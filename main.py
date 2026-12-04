@@ -69,7 +69,7 @@ def download_pdf():
 # ============================================================
 
 def label_path_of(pdf_stem, page_num):
-    return LABEL_DIR / f"{pdf_stem}_page_{page_num:04d}.md"
+    return LABEL_DIR / f"{pdf_stem}_page_{page_num:04d}.txt"
 
 
 def render_pdf(pdf_path):
