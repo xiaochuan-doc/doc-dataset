@@ -17,7 +17,7 @@ OUTPUT_PATH = "./output.md"
 PDF_DPI = 200
 
 # OCR 提示词
-PROMPT = "<image>\n<|grounding|>Convert the document to markdown."
+PROMPT = "<image>\nConvert the document to markdown."
 
 # T4 使用 float16
 DTYPE = torch.float16
