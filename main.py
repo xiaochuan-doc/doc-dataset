@@ -4,6 +4,7 @@ from pathlib import Path
 BASE_DIR = Path.cwd()
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+import re
 import time
 import zipfile
 
@@ -25,20 +26,70 @@ MODEL_ID = "deepseek-ai/DeepSeek-OCR"
 MODEL_DIR = BASE_DIR / "models" / "DeepSeek-OCR"
 
 PDF_DPI = 200
-PROMPT = "<image>\nConvert the document to markdown."
+PROMPT = "<image>\n<|grounding|>Convert the document to markdown."
 
 # vLLM 参数
 GPU_MEM_UTIL = 0.90     # 显存占比，OOM 就调低
 MAX_NUM_SEQS = 16       # 并发序列数，显存够可以加大到 32
-MAX_TOKENS = 6144   
+MAX_TOKENS = 6144
 CHUNK_SIZE = 32         # 每批提交的页数，每批结束就落盘，方便续跑
 
 RESUME = True
 
+# 清洗相关
+IMAGE_PLACEHOLDER = "![](image)"   # 图片区域的占位符，可自行修改
+SAVE_RAW = True                    # 是否另存清洗前的原始输出（用于检查）
+
 DATA_DIR = BASE_DIR / "data"
 IMAGE_DIR = DATA_DIR / "images"
 LABEL_DIR = DATA_DIR / "labels"
+RAW_DIR = BASE_DIR / "raw"         # 不在 data 下，不会进 zip
 ZIP_PATH = BASE_DIR / "data.zip"
+
+
+# ============================================================
+# 输出清洗：删除 <|ref|> / <|det|> 等标签
+# ============================================================
+
+# <|ref|>类别<|/ref|><|det|>[[x1,y1,x2,y2], ...]<|/det|>
+REF_DET_PATTERN = re.compile(
+    r"<\|ref\|>(.*?)<\|/ref\|>\s*<\|det\|>.*?<\|/det\|>",
+    re.DOTALL,
+)
+
+# 句子结束符（官方 token 用的是全角竖线）
+EOS_PATTERN = re.compile(r"<[｜|]end▁of▁sentence[｜|]>")
+
+# 被 max_tokens 截断时可能留下的不完整标签
+TRUNCATED_TAIL_PATTERN = re.compile(r"<\|(?:ref|det)\|>[^\n]*\Z")
+
+# 兜底：任何残留的单个标签
+STRAY_TAG_PATTERN = re.compile(r"<\|/?(?:ref|det)\|>")
+
+
+def clean_output(text):
+    if not text:
+        return ""
+
+    text = EOS_PATTERN.sub("", text)
+
+    # 图片区域换成占位符，其余类别只删标签、保留后面的正文
+    def repl(match):
+        label = match.group(1).strip()
+        return IMAGE_PLACEHOLDER if label == "image" else ""
+
+    text = REF_DET_PATTERN.sub(repl, text)
+
+    text = TRUNCATED_TAIL_PATTERN.sub("", text)
+    text = STRAY_TAG_PATTERN.sub("", text)
+
+    # 公式里个别特殊符号替换
+    text = text.replace("\\coloneqq", ":=").replace("\\eqqcolon", "=:")
+
+    # 压缩多余空行
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
 
 
 # ============================================================
@@ -69,7 +120,11 @@ def download_pdf():
 # ============================================================
 
 def label_path_of(pdf_stem, page_num):
-    return LABEL_DIR / f"{pdf_stem}_page_{page_num:04d}.txt"
+    return LABEL_DIR / f"{pdf_stem}_page_{page_num:04d}.md"
+
+
+def raw_path_of(pdf_stem, page_num):
+    return RAW_DIR / f"{pdf_stem}_page_{page_num:04d}.md"
 
 
 def render_pdf(pdf_path):
@@ -77,6 +132,8 @@ def render_pdf(pdf_path):
 
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
     LABEL_DIR.mkdir(parents=True, exist_ok=True)
+    if SAVE_RAW:
+        RAW_DIR.mkdir(parents=True, exist_ok=True)
 
     pdf_stem = pdf_path.stem
     tasks = []
@@ -174,8 +231,20 @@ def run_ocr(tasks, model_path):
         for (page_num, _, pdf_stem), out in zip(chunk, outputs):
             try:
                 comp = out.outputs[0]
-                text = comp.text.strip()
+                raw = comp.text
                 chunk_tokens += len(comp.token_ids)
+
+                # 先存原始输出，方便检查清洗是否正确
+                if SAVE_RAW:
+                    with open(
+                        raw_path_of(pdf_stem, page_num),
+                        "w",
+                        encoding="utf-8",
+                    ) as f:
+                        f.write(raw)
+
+                # 清洗后再存为最终标签
+                text = clean_output(raw)
 
                 with open(
                     label_path_of(pdf_stem, page_num),
