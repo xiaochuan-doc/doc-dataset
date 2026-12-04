@@ -8,29 +8,5 @@ authors = [
 ]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "addict>=2.4.0",
-    "easydict>=1.15",
-    "einops>=0.8.2",
-    "img2pdf>=0.6.3",
-    "numpy>=2.2.6",
-    "pillow>=13.0.0",
-    "pymupdf>=2.2",
-    "tokenizers==0.21.1",
-    "torch==2.6.0",
-    "torchaudio==2.6.0",
-    "torchvision==0.21.0",
-    "transformers==4.51.1",
-    "vllm",
+    
 ]
-
-[[tool.uv.index]]
-name = "pytorch-cu118"
-url = "https://download.pytorch.org/whl/cu118"
-explicit = true
-
-[tool.uv.sources]
-torch = { index = "pytorch-cu118" }
-torchvision = { index = "pytorch-cu118" }
-torchaudio = { index = "pytorch-cu118" }
-vllm = { url = "https://github.com/vllm-project/vllm/releases/download/v0.8.5/vllm-0.8.5%2Bcu118-cp38-abi3-manylinux1_x86_64.whl" }
-[tool.uv]
