@@ -30,7 +30,7 @@ PROMPT = "<image>\nConvert the document to markdown."
 # vLLM 参数
 GPU_MEM_UTIL = 0.90     # 显存占比，OOM 就调低
 MAX_NUM_SEQS = 16       # 并发序列数，显存够可以加大到 32
-MAX_TOKENS = 8192
+MAX_TOKENS = 6144   
 CHUNK_SIZE = 32         # 每批提交的页数，每批结束就落盘，方便续跑
 
 RESUME = True
@@ -135,7 +135,7 @@ def run_ocr(tasks, model_path):
         logits_processors=[NGramPerReqLogitsProcessor],
         gpu_memory_utilization=GPU_MEM_UTIL,
         max_num_seqs=MAX_NUM_SEQS,
-        max_model_len=MAX_TOKENS + 2048,
+        max_model_len=8192,
     )
 
     sampling = SamplingParams(
