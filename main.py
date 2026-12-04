@@ -26,7 +26,7 @@ MODEL_ID = "deepseek-ai/DeepSeek-OCR"
 MODEL_DIR = BASE_DIR / "models" / "DeepSeek-OCR"
 
 PDF_DPI = 200
-PROMPT = "<image>\n<|grounding|>Convert the document to markdown."
+PROMPT = "<image>\nConvert the document to markdown."
 
 # vLLM 参数
 GPU_MEM_UTIL = 0.90     # 显存占比，OOM 就调低
@@ -38,7 +38,7 @@ RESUME = True
 
 # 清洗相关
 IMAGE_PLACEHOLDER = "![](image)"   # 图片区域的占位符，可自行修改
-SAVE_RAW = True                    # 是否另存清洗前的原始输出（用于检查）
+SAVE_RAW = False                    # 是否另存清洗前的原始输出（用于检查）
 
 DATA_DIR = BASE_DIR / "data"
 IMAGE_DIR = DATA_DIR / "images"
