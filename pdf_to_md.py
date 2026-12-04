@@ -2,6 +2,7 @@
 import os
 import torch
 import fitz
+import time
 from PIL import Image
 from transformers import AutoModel, AutoTokenizer
 
@@ -16,7 +17,7 @@ OUTPUT_PATH = "./output.md"
 PDF_DPI = 200
 
 # OCR 提示词
-PROMPT = "<image>\nConvert the document to markdown."
+PROMPT = "<image>\n<|grounding|>Convert the document to markdown."
 
 # T4 使用 float16
 DTYPE = torch.float16
@@ -81,7 +82,12 @@ def recognize_page(image, tokenizer, model, page_number):
     os.makedirs("./ocr_temp", exist_ok=True)
 
     image_path = f"./ocr_temp/page_{page_number}.png"
-    image.save(image_path, format="PNG")
+    image.save(image_path)
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    start_time = time.perf_counter()
 
     result = model.infer(
         tokenizer,
@@ -91,14 +97,30 @@ def recognize_page(image, tokenizer, model, page_number):
         base_size=1024,
         image_size=640,
         crop_mode=True,
-        save_results=False
+        save_results=False,
+        eval_mode=True
     )
 
-    if isinstance(result, str):
-        return result
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
-    return str(result)
+    elapsed = time.perf_counter() - start_time
 
+    if not isinstance(result, str):
+        raise RuntimeError(f"模型没有返回文本，实际返回：{type(result)}")
+
+    token_count = len(
+        tokenizer.encode(result, add_special_tokens=False)
+    )
+
+    speed = token_count / elapsed if elapsed > 0 else 0
+
+    print(f"第 {page_number} 页识别完成")
+    print(f"Tokens: {token_count}")
+    print(f"耗时: {elapsed:.2f}s")
+    print(f"速度: {speed:.2f} tokens/s")
+
+    return result
 def main():
     if not os.path.exists(PDF_PATH):
         raise FileNotFoundError(f"找不到 PDF 文件: {PDF_PATH}")
