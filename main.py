@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 import fitz
+
 from PIL import Image
 from huggingface_hub import hf_hub_download
 from transformers import AutoModel, AutoTokenizer
@@ -19,41 +20,91 @@ from transformers import AutoModel, AutoTokenizer
 HF_REPO_ID = "xiaochuan-dev/raw-pdf"
 HF_REPO_TYPE = "dataset"
 
-# Hugging Face 中的 PDF 文件名
-# 可以填写仓库中的相对路径
+# PDF 文件
 PDF_FILES = [
     "26李林880题-试题册（数一）.pdf",
 ]
 
-# DeepSeek-OCR 模型
+# DeepSeek-OCR
 MODEL_PATH = "deepseek-ai/DeepSeek-OCR"
 
 # Hugging Face Token
-# 如果仓库公开，可以保持 None
 HF_TOKEN = None
 
-# 输出目录
+# 多 GPU 分配策略
+# auto: 自动分配
+# balanced: 尽量均匀分配到多张 GPU
+DEVICE_MAP = "auto"
+
+# 数据集目录
 DATA_DIR = Path("./data")
 IMAGE_DIR = DATA_DIR / "images"
 LABEL_DIR = DATA_DIR / "labels"
 
-# ZIP 输出
+# ZIP
 ZIP_PATH = Path("./data.zip")
 
-# PDF 渲染分辨率
+# PDF 渲染 DPI
 PDF_DPI = 200
 
 # OCR 提示词
 PROMPT = "<image>\nConvert the document to markdown."
 
-# T4 使用 float16
+# 模型精度
 DTYPE = torch.float16
 
 # ============================================================
 
 
+def print_gpu_info():
+    """显示 GPU 信息"""
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("没有检测到可用的 CUDA GPU")
+
+    gpu_count = torch.cuda.device_count()
+
+    print("\n========== GPU 信息 ==========")
+    print(f"GPU 数量: {gpu_count}")
+
+    for i in range(gpu_count):
+
+        props = torch.cuda.get_device_properties(i)
+
+        total_memory = props.total_memory / 1024**3
+
+        print(f"\nGPU {i}: {props.name}")
+        print(f"显存: {total_memory:.2f} GB")
+
+    print("==============================\n")
+
+
+def cuda_synchronize():
+    """同步所有 GPU，确保计时准确"""
+
+    if torch.cuda.is_available():
+
+        for i in range(torch.cuda.device_count()):
+            torch.cuda.synchronize(i)
+
+
+def print_gpu_memory():
+    """显示各 GPU 当前显存占用"""
+
+    for i in range(torch.cuda.device_count()):
+
+        allocated = torch.cuda.memory_allocated(i) / 1024**3
+        reserved = torch.cuda.memory_reserved(i) / 1024**3
+
+        print(
+            f"GPU {i}: "
+            f"已分配 {allocated:.2f} GB | "
+            f"已保留 {reserved:.2f} GB"
+        )
+
+
 def load_model():
-    """加载 DeepSeek-OCR 模型"""
+    """加载 DeepSeek-OCR，支持多 GPU 模型切分"""
 
     print("正在加载模型...")
 
@@ -66,25 +117,36 @@ def load_model():
         MODEL_PATH,
         trust_remote_code=True,
         use_safetensors=True,
-        torch_dtype=DTYPE
+        torch_dtype=DTYPE,
+        device_map=DEVICE_MAP,
+        low_cpu_mem_usage=True,
+        offload_folder="./model_offload"
     )
 
-    model = model.eval().cuda()
+    # 注意：使用 device_map 后不能再调用 .cuda()
+    model = model.eval()
 
-    print("模型加载完成")
+    print("\n模型加载完成")
+    print(f"分配策略: {DEVICE_MAP}")
+
+    # 显示模型实际分配情况
+    if hasattr(model, "hf_device_map"):
+
+        print("\n模型设备分配:")
+
+        for name, device in model.hf_device_map.items():
+            print(f"{name}: {device}")
+
+    print("\n当前显存占用:")
+    print_gpu_memory()
 
     return tokenizer, model
 
 
 def download_pdf(pdf_filename):
-    """
-    从 Hugging Face 下载指定 PDF。
+    """从 Hugging Face 下载 PDF"""
 
-    pdf_filename:
-        Hugging Face 仓库中的文件路径
-    """
-
-    print(f"\n正在从 Hugging Face 下载: {pdf_filename}")
+    print(f"\n正在下载: {pdf_filename}")
 
     pdf_path = hf_hub_download(
         repo_id=HF_REPO_ID,
@@ -99,7 +161,7 @@ def download_pdf(pdf_filename):
 
 
 def render_page(page):
-    """将 PDF 页面渲染为灰度图片"""
+    """PDF 页面渲染为灰度图片"""
 
     zoom = PDF_DPI / 72
 
@@ -120,13 +182,18 @@ def render_page(page):
     return image
 
 
-def recognize_page(image, tokenizer, model, image_path, page_number):
-    """识别单页图片"""
+def recognize_page(
+    image,
+    tokenizer,
+    model,
+    image_path,
+    page_number
+):
+    """识别单页"""
 
-    print(f"正在识别第 {page_number} 页...")
+    print(f"\n正在识别第 {page_number} 页...")
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    cuda_synchronize()
 
     start_time = time.perf_counter()
 
@@ -142,8 +209,7 @@ def recognize_page(image, tokenizer, model, image_path, page_number):
         eval_mode=True
     )
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    cuda_synchronize()
 
     elapsed = time.perf_counter() - start_time
 
@@ -166,25 +232,19 @@ def recognize_page(image, tokenizer, model, image_path, page_number):
     print(f"耗时: {elapsed:.2f}s")
     print(f"速度: {speed:.2f} tokens/s")
 
+    print_gpu_memory()
+
     return result
 
 
 def process_pdf(pdf_filename, tokenizer, model):
-    """
-    处理一个 Hugging Face PDF。
-
-    1. 下载 PDF
-    2. 渲染每一页
-    3. 灰度化并保存图片
-    4. OCR 生成 Markdown 标签
-    """
+    """处理一个 PDF"""
 
     pdf_path = download_pdf(pdf_filename)
 
-    # 使用 PDF 文件名作为数据集文件名前缀
     pdf_name = Path(pdf_filename).stem
 
-    print(f"\n开始处理 PDF: {pdf_name}")
+    print(f"\n========== 开始处理 {pdf_name} ==========")
 
     doc = fitz.open(pdf_path)
 
@@ -195,76 +255,70 @@ def process_pdf(pdf_filename, tokenizer, model):
     success_count = 0
     failed_pages = []
 
-    for index, page in enumerate(doc):
+    try:
 
-        page_number = index + 1
+        for index, page in enumerate(doc):
 
-        # 文件名
-        filename = f"{pdf_name}_page_{page_number:04d}"
+            page_number = index + 1
 
-        image_path = IMAGE_DIR / f"{filename}.png"
-        label_path = LABEL_DIR / f"{filename}.md"
+            filename = f"{pdf_name}_page_{page_number:04d}"
 
-        try:
+            image_path = IMAGE_DIR / f"{filename}.png"
+            label_path = LABEL_DIR / f"{filename}.md"
 
-            # ----------------------------------------
-            # 1. PDF 页面渲染为灰度图
-            # ----------------------------------------
+            try:
 
-            image = render_page(page)
+                # 1. PDF 渲染
+                image = render_page(page)
 
-            image.save(
-                image_path,
-                format="PNG"
-            )
+                # 2. 保存灰度图片
+                image.save(
+                    image_path,
+                    format="PNG"
+                )
 
-            print(
-                f"[{page_number}/{total_pages}] "
-                f"图片保存: {image_path}"
-            )
+                print(
+                    f"[{page_number}/{total_pages}] "
+                    f"图片保存: {image_path}"
+                )
 
-            # ----------------------------------------
-            # 2. OCR 识别
-            # ----------------------------------------
+                # 3. OCR
+                result = recognize_page(
+                    image,
+                    tokenizer,
+                    model,
+                    image_path,
+                    page_number
+                )
 
-            result = recognize_page(
-                image,
-                tokenizer,
-                model,
-                image_path,
-                page_number
-            )
+                # 4. 保存 Markdown
+                with open(
+                    label_path,
+                    "w",
+                    encoding="utf-8"
+                ) as f:
 
-            # ----------------------------------------
-            # 3. 保存 Markdown 标签
-            # ----------------------------------------
+                    f.write(result)
 
-            with open(
-                label_path,
-                "w",
-                encoding="utf-8"
-            ) as f:
+                print(f"标签保存: {label_path}")
 
-                f.write(result)
+                success_count += 1
 
-            print(f"标签保存: {label_path}")
+                del image
 
-            success_count += 1
+            except Exception as e:
 
-            # 释放图片内存
-            del image
+                print(
+                    f"第 {page_number} 页处理失败: {e}"
+                )
 
-        except Exception as e:
+                failed_pages.append(page_number)
 
-            print(
-                f"第 {page_number} 页处理失败: {e}"
-            )
+    finally:
 
-            failed_pages.append(page_number)
+        doc.close()
 
-    doc.close()
-
-    print(f"\nPDF 处理完成: {pdf_name}")
+    print(f"\n========== {pdf_name} 处理结束 ==========")
     print(f"总页数: {total_pages}")
     print(f"成功: {success_count}")
     print(f"失败: {len(failed_pages)}")
@@ -276,7 +330,7 @@ def process_pdf(pdf_filename, tokenizer, model):
 
 
 def create_zip():
-    """将整个 data 文件夹打包为 ZIP"""
+    """打包 data 文件夹"""
 
     print("\n正在打包数据集...")
 
@@ -291,7 +345,6 @@ def create_zip():
 
             if file_path.is_file():
 
-                # 保留 data/images 和 data/labels 目录结构
                 arcname = file_path.relative_to(
                     DATA_DIR.parent
                 )
@@ -301,7 +354,8 @@ def create_zip():
                     arcname
                 )
 
-    print(f"数据集打包完成: {ZIP_PATH.resolve()}")
+    print(f"\n打包完成: {ZIP_PATH.resolve()}")
+
     print(
         f"ZIP 大小: "
         f"{ZIP_PATH.stat().st_size / 1024 / 1024:.2f} MB"
@@ -310,7 +364,10 @@ def create_zip():
 
 def main():
 
-    # 创建目录
+    # 1. 检查 GPU
+    print_gpu_info()
+
+    # 2. 创建目录
     IMAGE_DIR.mkdir(
         parents=True,
         exist_ok=True
@@ -321,18 +378,18 @@ def main():
         exist_ok=True
     )
 
-    os.makedirs(
-        "./ocr_temp",
+    Path("./ocr_temp").mkdir(
+        parents=True,
         exist_ok=True
     )
 
-    # 加载模型一次
+    # 3. 加载模型一次
     tokenizer, model = load_model()
 
     total_success = 0
     total_failed = 0
 
-    # 逐个处理指定的 PDF
+    # 4. 逐个处理 PDF
     for pdf_filename in PDF_FILES:
 
         success, failed = process_pdf(
@@ -344,7 +401,7 @@ def main():
         total_success += success
         total_failed += len(failed)
 
-    # 所有 PDF 处理结束后统一打包
+    # 5. 打包
     create_zip()
 
     print("\n========== 全部任务完成 ==========")
@@ -352,7 +409,10 @@ def main():
     print(f"失败页面: {total_failed}")
     print(f"图片目录: {IMAGE_DIR}")
     print(f"标签目录: {LABEL_DIR}")
-    print(f"数据集压缩包: {ZIP_PATH}")
+    print(f"压缩包: {ZIP_PATH}")
+
+    print("\n最终 GPU 显存占用:")
+    print_gpu_memory()
 
 
 if __name__ == "__main__":
