@@ -9,7 +9,7 @@ from transformers import AutoModel, AutoTokenizer
 
 MODEL_PATH = "deepseek-ai/DeepSeek-OCR"
 
-PDF_PATH = "./input.pdf"
+PDF_PATH = "./bbb.pdf"
 OUTPUT_PATH = "./output.md"
 
 # PDF 渲染分辨率
@@ -74,13 +74,19 @@ def pdf_to_images(pdf_path):
     return images
 
 
+
 def recognize_page(image, tokenizer, model, page_number):
     print(f"正在识别第 {page_number} 页...")
+
+    os.makedirs("./ocr_temp", exist_ok=True)
+
+    image_path = f"./ocr_temp/page_{page_number}.png"
+    image.save(image_path, format="PNG")
 
     result = model.infer(
         tokenizer,
         prompt=PROMPT,
-        image_file=image,
+        image_file=image_path,
         output_path="./ocr_temp",
         base_size=1024,
         image_size=640,
@@ -92,7 +98,6 @@ def recognize_page(image, tokenizer, model, page_number):
         return result
 
     return str(result)
-
 
 def main():
     if not os.path.exists(PDF_PATH):
