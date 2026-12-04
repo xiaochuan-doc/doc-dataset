@@ -1,16 +1,27 @@
 
 import os
-import time
-import zipfile
-import multiprocessing as mp
 
+# 必须在导入 transformers 之前设置，使用独立的模型代码缓存目录
 from pathlib import Path
+
+BASE_DIR = Path.cwd()
+os.environ["HF_MODULES_CACHE"] = str(
+    (BASE_DIR / ".hf_modules_patched").resolve()
+)
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+import re
+import time
+import traceback
+import multiprocessing as mp
+import queue
+import zipfile
+import shutil
 
 import torch
 import fitz
 
-from PIL import Image
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, snapshot_download
 from transformers import AutoModel, AutoTokenizer
 
 
@@ -18,537 +29,456 @@ from transformers import AutoModel, AutoTokenizer
 # 配置
 # ============================================================
 
-# Hugging Face
-HF_REPO_ID = "xiaochuan-dev/raw-pdf"
-HF_REPO_TYPE = "dataset"
-HF_TOKEN = None
+# PDF 数据集
+PDF_REPO = "xiaochuan-dev/raw-pdf"
+PDF_FILENAME = "26李林880题-试题册（数一）.pdf"
 
-# PDF 文件
-PDF_FILES = [
-    "26李林880题-试题册（数一）.pdf",
-]
+# OCR 模型
+MODEL_ID = "deepseek-ai/DeepSeek-OCR"
+MODEL_DIR = BASE_DIR / "models" / "DeepSeek-OCR"
 
-# DeepSeek-OCR
-MODEL_PATH = "deepseek-ai/DeepSeek-OCR"
-
-# 使用哪些 GPU
-# 两张卡： [0, 1]
-# 四张卡： [0, 1, 2, 3]
+# GPU 配置
 GPU_IDS = [0, 1]
-
-# 模型精度
-DTYPE = torch.float16
 
 # PDF 渲染
 PDF_DPI = 200
 
+# 模型精度
+DTYPE = torch.float16
+
 # OCR 提示词
 PROMPT = "<image>\nConvert the document to markdown."
 
-# OCR 参数
-BASE_SIZE = 1024
-IMAGE_SIZE = 640
-CROP_MODE = True
-
 # 输出目录
-DATA_DIR = Path("./data")
+DATA_DIR = BASE_DIR / "data"
 IMAGE_DIR = DATA_DIR / "images"
 LABEL_DIR = DATA_DIR / "labels"
 
 # 临时目录
-TEMP_DIR = Path("./ocr_temp")
+TEMP_DIR = BASE_DIR / "ocr_temp"
 
 # ZIP
-ZIP_PATH = Path("./data.zip")
+ZIP_PATH = BASE_DIR / "data.zip"
+
 
 # ============================================================
+# 修复 DeepSeek-OCR 的 dtype 冲突
+# ============================================================
 
+def patch_model_code(model_dir):
+    """
+    修复官方 modeling_deepseekocr.py 中的 masked_scatter_。
 
-def print_gpu_info():
-    """显示 GPU 信息"""
-
-    if not torch.cuda.is_available():
-        raise RuntimeError("没有检测到 CUDA GPU")
-
-    gpu_count = torch.cuda.device_count()
-
-    print("\n========== GPU 信息 ==========")
-    print(f"检测到 GPU: {gpu_count}")
-
-    for i in range(gpu_count):
-
-        props = torch.cuda.get_device_properties(i)
-
-        print(
-            f"GPU {i}: {props.name} | "
-            f"{props.total_memory / 1024**3:.2f} GB"
+    原始代码：
+        inputs_embeds[idx].masked_scatter_(
+            images_seq_mask[idx].unsqueeze(-1).cuda(),
+            images_in_this_batch
         )
 
-    print("==============================\n")
+    修复后：
+        将视觉特征转换为 inputs_embeds 的 device 和 dtype。
+    """
 
-    for gpu_id in GPU_IDS:
+    source_file = model_dir / "modeling_deepseekocr.py"
 
-        if gpu_id < 0 or gpu_id >= gpu_count:
-            raise ValueError(f"GPU ID 无效: {gpu_id}")
+    if not source_file.exists():
+        raise FileNotFoundError(
+            f"找不到模型代码：{source_file}"
+        )
+
+    source = source_file.read_text(encoding="utf-8")
+
+    # 已经修复过
+    if (
+        "images_in_this_batch = images_in_this_batch.to(" in source
+        and "dtype=inputs_embeds.dtype" in source
+    ):
+        print("[Patch] 模型 dtype 修复已经存在")
+        return
+
+    pattern = re.compile(
+        r"(?m)^([ \t]*)inputs_embeds\[idx\]\.masked_scatter_"
+        r"\(images_seq_mask\[idx\]\.unsqueeze\(-1\)\.cuda\(\),"
+        r"\s*images_in_this_batch\)\s*$"
+    )
+
+    def replacement(match):
+        indent = match.group(1)
+
+        return (
+            f"{indent}images_in_this_batch = images_in_this_batch.to(\n"
+            f"{indent}    device=inputs_embeds.device,\n"
+            f"{indent}    dtype=inputs_embeds.dtype,\n"
+            f"{indent})\n"
+            f"{indent}images_seq_mask_row = "
+            f"images_seq_mask[idx].unsqueeze(-1).to(\n"
+            f"{indent}    device=inputs_embeds.device\n"
+            f"{indent})\n"
+            f"{indent}inputs_embeds[idx].masked_scatter_(\n"
+            f"{indent}    images_seq_mask_row,\n"
+            f"{indent}    images_in_this_batch\n"
+            f"{indent})"
+        )
+
+    patched_source, count = pattern.subn(replacement, source)
+
+    if count != 1:
+        raise RuntimeError(
+            "无法自动修复模型代码！\n"
+            f"找到的匹配数量：{count}\n"
+            "请检查 modeling_deepseekocr.py 的版本，"
+            "不能继续使用未修复的模型。"
+        )
+
+    # 原子替换文件，避免直接修改缓存中的共享文件
+    temp_file = source_file.with_suffix(".patched.py")
+    temp_file.write_text(patched_source, encoding="utf-8")
+    os.replace(temp_file, source_file)
+
+    print("[Patch] 成功修复 masked_scatter_ dtype 冲突")
 
 
-def download_pdf(pdf_filename):
-    """从 Hugging Face 下载 PDF"""
+# ============================================================
+# 下载模型
+# ============================================================
 
-    print(f"\n正在下载: {pdf_filename}")
+def download_model():
+    print("\n========== 下载 OCR 模型 ==========")
+
+    MODEL_DIR.parent.mkdir(parents=True, exist_ok=True)
+
+    model_path = snapshot_download(
+        repo_id=MODEL_ID,
+        local_dir=str(MODEL_DIR),
+    )
+
+    model_path = Path(model_path)
+
+    print(f"[Model] 模型目录：{model_path}")
+
+    # 必须先修复代码，再启动 GPU worker
+    patch_model_code(model_path)
+
+    return model_path
+
+
+# ============================================================
+# 下载 PDF
+# ============================================================
+
+def download_pdf():
+    print("\n========== 下载 PDF ==========")
 
     pdf_path = hf_hub_download(
-        repo_id=HF_REPO_ID,
-        filename=pdf_filename,
-        repo_type=HF_REPO_TYPE,
-        token=HF_TOKEN
+        repo_id=PDF_REPO,
+        filename=PDF_FILENAME,
+        repo_type="dataset",
     )
 
-    print(f"下载完成: {pdf_path}")
+    print(f"[PDF] 下载完成：{pdf_path}")
 
-    return pdf_path
-
-
-def render_page(page):
-    """将 PDF 页面渲染为灰度图片"""
-
-    zoom = PDF_DPI / 72
-
-    matrix = fitz.Matrix(zoom, zoom)
-
-    pix = page.get_pixmap(
-        matrix=matrix,
-        colorspace=fitz.csGRAY,
-        alpha=False
-    )
-
-    return Image.frombytes(
-        "L",
-        (pix.width, pix.height),
-        pix.samples
-    )
+    return Path(pdf_path)
 
 
-def prepare_pdf(pdf_filename):
-    """
-    下载 PDF 并渲染所有页面。
+# ============================================================
+# PDF 转灰度图片
+# ============================================================
 
-    返回 OCR 任务列表。
-    """
+def render_pdf(pdf_path):
+    print("\n========== PDF 渲染 ==========")
 
-    pdf_path = download_pdf(pdf_filename)
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    LABEL_DIR.mkdir(parents=True, exist_ok=True)
 
-    pdf_name = Path(pdf_filename).stem
-
-    print(f"\n========== 渲染 PDF: {pdf_name} ==========")
-
-    doc = fitz.open(pdf_path)
-
-    total_pages = len(doc)
-
-    print(f"总页数: {total_pages}")
+    pdf_stem = pdf_path.stem
 
     tasks = []
 
-    try:
+    scale = PDF_DPI / 72
+    matrix = fitz.Matrix(scale, scale)
 
-        for index, page in enumerate(doc):
+    with fitz.open(pdf_path) as pdf:
+        total_pages = len(pdf)
 
-            page_number = index + 1
+        print(f"[PDF] 总页数：{total_pages}")
 
-            filename = (
-                f"{pdf_name}_page_{page_number:04d}"
+        for index, page in enumerate(pdf):
+            page_num = index + 1
+
+            image_name = f"{pdf_stem}_page_{page_num:04d}.png"
+            image_path = IMAGE_DIR / image_name
+
+            pix = page.get_pixmap(
+                matrix=matrix,
+                colorspace=fitz.csGRAY,
+                alpha=False,
             )
 
-            image_path = IMAGE_DIR / f"{filename}.png"
-            label_path = LABEL_DIR / f"{filename}.md"
+            pix.save(str(image_path))
 
-            try:
+            tasks.append(
+                (page_num, str(image_path), pdf_stem)
+            )
 
-                image = render_page(page)
-
-                image.save(
-                    image_path,
-                    format="PNG"
-                )
-
-                image.close()
-
-                tasks.append({
-                    "image_path": str(image_path),
-                    "label_path": str(label_path),
-                    "page_number": page_number,
-                    "pdf_name": pdf_name
-                })
-
-                print(
-                    f"[{page_number}/{total_pages}] "
-                    f"图片已保存: {image_path}"
-                )
-
-            except Exception as e:
-
-                print(
-                    f"第 {page_number} 页渲染失败: {e}"
-                )
-
-    finally:
-
-        doc.close()
-
-    print(f"{pdf_name} 渲染完成，共 {len(tasks)} 页")
+            print(
+                f"[Render] {page_num}/{total_pages} "
+                f"{image_name}"
+            )
 
     return tasks
 
 
 # ============================================================
-# GPU 工作进程
+# 每张 GPU 的 OCR Worker
 # ============================================================
 
-def gpu_worker(gpu_id, tasks, result_queue):
-    """
-    一个进程对应一张 GPU。
-
-    每个进程：
-    1. 加载独立的完整模型
-    2. 加载 tokenizer
-    3. 处理分配到的页面
-    4. 保存 Markdown
-    """
+def gpu_worker(gpu_id, tasks, result_queue, model_path):
+    success_count = 0
+    failed_count = 0
 
     try:
-
-        # 设置当前进程使用的 GPU
+        # 每个进程绑定自己的 GPU
         torch.cuda.set_device(gpu_id)
 
         device = torch.device(f"cuda:{gpu_id}")
 
-        print(
-            f"\n[GPU {gpu_id}] "
-            f"正在加载 DeepSeek-OCR..."
-        )
+        torch.set_num_threads(4)
 
-        # 每个进程独立加载 tokenizer
+        print(f"\n[GPU {gpu_id}] 正在加载 Tokenizer")
+
         tokenizer = AutoTokenizer.from_pretrained(
-            MODEL_PATH,
-            trust_remote_code=True
+            model_path,
+            trust_remote_code=True,
+            local_files_only=True,
         )
 
-        # 每个进程加载一份完整模型
-        # 不使用 device_map，不进行模型切分
+        print(f"[GPU {gpu_id}] 正在加载模型")
+
         model = AutoModel.from_pretrained(
-            MODEL_PATH,
+            model_path,
             trust_remote_code=True,
             use_safetensors=True,
-            torch_dtype=DTYPE
+            torch_dtype=DTYPE,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
         )
 
         model = model.eval().to(device)
 
+        print(f"[GPU {gpu_id}] 模型加载完成")
         print(
-            f"[GPU {gpu_id}] 模型加载完成"
+            f"[GPU {gpu_id}] 分配到 "
+            f"{len(tasks)} 个页面任务"
         )
 
-        print(
-            f"[GPU {gpu_id}] "
-            f"分配到 {len(tasks)} 个页面任务"
-        )
+        # 每张 GPU 使用独立临时目录
+        worker_temp = TEMP_DIR / f"gpu_{gpu_id}"
+        worker_temp.mkdir(parents=True, exist_ok=True)
 
-        # 每个 GPU 使用独立临时目录
-        output_dir = TEMP_DIR / f"gpu_{gpu_id}"
-
-        output_dir.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        success_count = 0
-        failed_pages = []
-
-        for task in tasks:
-
-            image_path = task["image_path"]
-            label_path = task["label_path"]
-            page_number = task["page_number"]
-            pdf_name = task["pdf_name"]
+        for page_num, image_path, pdf_stem in tasks:
 
             print(
-                f"\n[GPU {gpu_id}] "
-                f"正在识别 {pdf_name} 第 {page_number} 页"
+                f"\n[GPU {gpu_id}] 正在识别 "
+                f"{pdf_stem} 第 {page_num} 页"
             )
 
             try:
-
-                torch.cuda.synchronize(gpu_id)
-
                 start_time = time.perf_counter()
 
-                # OCR
+                # 官方 infer 接口
                 result = model.infer(
                     tokenizer,
                     prompt=PROMPT,
                     image_file=image_path,
-                    output_path=str(output_dir),
-                    base_size=BASE_SIZE,
-                    image_size=IMAGE_SIZE,
-                    crop_mode=CROP_MODE,
+                    output_path=str(worker_temp),
+                    base_size=1024,
+                    image_size=640,
+                    crop_mode=True,
                     save_results=False,
-                    eval_mode=True
+                    eval_mode=True,
                 )
 
-                torch.cuda.synchronize(gpu_id)
+                torch.cuda.synchronize(device)
 
                 elapsed = time.perf_counter() - start_time
 
-                if not isinstance(result, str):
+                if result is None:
+                    result = ""
 
-                    raise RuntimeError(
-                        f"模型返回类型错误: {type(result)}"
-                    )
+                result = str(result).strip()
 
+                # 保存 Markdown
+                label_name = (
+                    f"{pdf_stem}_page_{page_num:04d}.md"
+                )
+
+                label_path = LABEL_DIR / label_name
+
+                with open(
+                    label_path,
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(result + "\n")
+
+                # Token 统计
                 token_count = len(
                     tokenizer.encode(
                         result,
-                        add_special_tokens=False
+                        add_special_tokens=False,
                     )
                 )
 
                 speed = (
                     token_count / elapsed
-                    if elapsed > 0 else 0
+                    if elapsed > 0
+                    else 0
                 )
 
-                # 保存 Markdown
-                with open(
-                    label_path,
-                    "w",
-                    encoding="utf-8"
-                ) as f:
-
-                    f.write(result)
+                print(
+                    f"[GPU {gpu_id}] 第 {page_num} 页完成 | "
+                    f"Tokens: {token_count} | "
+                    f"耗时: {elapsed:.2f}s | "
+                    f"速度: {speed:.2f} tokens/s"
+                )
 
                 success_count += 1
 
-                print(
-                    f"[GPU {gpu_id}] "
-                    f"第 {page_number} 页完成"
-                )
-
-                print(f"Tokens: {token_count}")
-                print(f"耗时: {elapsed:.2f}s")
-                print(f"速度: {speed:.2f} tokens/s")
-
-                allocated = (
-                    torch.cuda.memory_allocated(gpu_id)
-                    / 1024**3
-                )
-
-                reserved = (
-                    torch.cuda.memory_reserved(gpu_id)
-                    / 1024**3
-                )
+            except Exception:
+                failed_count += 1
 
                 print(
-                    f"GPU {gpu_id} 显存: "
-                    f"{allocated:.2f} GB / "
-                    f"已保留 {reserved:.2f} GB"
+                    f"\n[GPU {gpu_id}] "
+                    f"第 {page_num} 页失败"
                 )
 
-            except Exception as e:
+                traceback.print_exc()
 
-                print(
-                    f"[GPU {gpu_id}] "
-                    f"第 {page_number} 页失败: {e}"
-                )
-
-                failed_pages.append(
-                    (pdf_name, page_number, str(e))
-                )
-
-        # 返回工作结果
-        result_queue.put({
-            "gpu_id": gpu_id,
-            "success": success_count,
-            "failed": failed_pages,
-            "worker_error": None
-        })
-
-        print(
-            f"\n[GPU {gpu_id}] "
-            f"全部任务完成，成功 {success_count} 页"
-        )
-
-        # 释放模型
         del model
         del tokenizer
 
         torch.cuda.empty_cache()
 
-    except Exception as e:
+    except Exception:
+        print(f"\n[GPU {gpu_id}] Worker 启动失败")
+        traceback.print_exc()
 
-        print(
-            f"\n[GPU {gpu_id}] 工作进程异常: {e}"
+        failed_count = len(tasks) - success_count
+
+    finally:
+        result_queue.put(
+            (gpu_id, success_count, failed_count)
         )
 
-        result_queue.put({
-            "gpu_id": gpu_id,
-            "success": 0,
-            "failed": [],
-            "worker_error": str(e)
-        })
-
 
 # ============================================================
-# 多 GPU 数据并行调度
+# 启动多 GPU 数据并行
 # ============================================================
 
-def run_multi_gpu(tasks):
-    """
-    将页面任务分配给多个 GPU。
+def run_multi_gpu(tasks, model_path):
+    print("\n========== 启动多 GPU OCR ==========")
 
-    采用轮询分配：
-    GPU 0: 1, 3, 5, 7...
-    GPU 1: 2, 4, 6, 8...
-    """
+    gpu_count = torch.cuda.device_count()
 
-    if not tasks:
-        print("没有需要识别的页面")
-        return 0, []
+    print(f"[CUDA] 检测到 {gpu_count} 张 GPU")
 
-    gpu_count = len(GPU_IDS)
-
-    # 创建每张 GPU 的任务列表
-    gpu_tasks = {
-        gpu_id: []
-        for gpu_id in GPU_IDS
-    }
-
-    # 轮询分配
-    for index, task in enumerate(tasks):
-
-        gpu_id = GPU_IDS[index % gpu_count]
-
-        gpu_tasks[gpu_id].append(task)
-
-    print("\n========== 多 GPU 任务分配 ==========")
+    if gpu_count == 0:
+        raise RuntimeError("没有检测到 CUDA GPU")
 
     for gpu_id in GPU_IDS:
+        if gpu_id >= gpu_count:
+            raise RuntimeError(
+                f"GPU {gpu_id} 不存在，当前只有 {gpu_count} 张 GPU"
+            )
 
-        print(
-            f"GPU {gpu_id}: "
-            f"{len(gpu_tasks[gpu_id])} 页"
-        )
+    # 轮询分配任务
+    gpu_tasks = {
+        gpu_id: tasks[i::len(GPU_IDS)]
+        for i, gpu_id in enumerate(GPU_IDS)
+    }
 
-    print("====================================\n")
-
-    # 必须使用 spawn
     ctx = mp.get_context("spawn")
-
     result_queue = ctx.Queue()
 
     processes = []
 
-    # 启动每张 GPU 对应的进程
     for gpu_id in GPU_IDS:
-
-        assigned_tasks = gpu_tasks[gpu_id]
-
-        if not assigned_tasks:
-            continue
-
         process = ctx.Process(
             target=gpu_worker,
             args=(
                 gpu_id,
-                assigned_tasks,
-                result_queue
+                gpu_tasks[gpu_id],
+                result_queue,
+                str(model_path),
             ),
-            name=f"GPU-Worker-{gpu_id}"
         )
 
         process.start()
-
         processes.append(process)
 
-    # 等待所有工作进程结束
+    # 等待所有 GPU 进程结束
     for process in processes:
-
         process.join()
 
-    # 汇总结果
-    total_success = 0
-    all_failed = []
+    # 收集结果
+    results = []
 
     for _ in processes:
-
         try:
-
-            result = result_queue.get(timeout=10)
-
-            total_success += result["success"]
-
-            all_failed.extend(
-                result["failed"]
+            results.append(
+                result_queue.get(timeout=15)
             )
-
-            if result["worker_error"]:
-
-                print(
-                    f"GPU {result['gpu_id']} "
-                    f"进程错误: {result['worker_error']}"
-                )
-
-        except Exception as e:
-
-            print(f"获取 GPU 工作结果失败: {e}")
-
-    # 检查进程退出状态
-    for process in processes:
-
-        if process.exitcode != 0:
-
-            print(
-                f"警告: {process.name} "
-                f"异常退出，exitcode={process.exitcode}"
-            )
+        except queue.Empty:
+            print("[Warning] 未收到某个 GPU Worker 的统计结果")
 
     result_queue.close()
 
-    return total_success, all_failed
+    total_success = sum(x[1] for x in results)
+    total_failed = sum(x[2] for x in results)
+
+    print("\n========== OCR 统计 ==========")
+
+    for gpu_id, success, failed in sorted(results):
+        print(
+            f"GPU {gpu_id}: "
+            f"成功 {success} 页，失败 {failed} 页"
+        )
+
+    print(f"总成功：{total_success}")
+    print(f"总失败：{total_failed}")
+
+    for process in processes:
+        if process.exitcode != 0:
+            print(
+                f"[Warning] Worker 异常退出，"
+                f"exitcode={process.exitcode}"
+            )
 
 
 # ============================================================
-# ZIP 打包
+# 打包数据集
 # ============================================================
 
-def create_zip():
+def make_zip():
+    print("\n========== 打包数据集 ==========")
 
-    print("\n正在打包数据集...")
+    if ZIP_PATH.exists():
+        ZIP_PATH.unlink()
 
     with zipfile.ZipFile(
         ZIP_PATH,
         "w",
         compression=zipfile.ZIP_DEFLATED,
-        compresslevel=6
-    ) as zip_file:
+    ) as zf:
 
         for file_path in DATA_DIR.rglob("*"):
-
             if file_path.is_file():
+                arcname = file_path.relative_to(BASE_DIR)
+                zf.write(file_path, arcname)
 
-                arcname = file_path.relative_to(
-                    DATA_DIR.parent
-                )
-
-                zip_file.write(
-                    file_path,
-                    arcname
-                )
-
-    print(f"\n打包完成: {ZIP_PATH.resolve()}")
-
+    print(f"[ZIP] 打包完成：{ZIP_PATH}")
     print(
-        f"ZIP 大小: "
+        f"[ZIP] 文件大小："
         f"{ZIP_PATH.stat().st_size / 1024 / 1024:.2f} MB"
     )
 
@@ -558,75 +488,40 @@ def create_zip():
 # ============================================================
 
 def main():
+    print("====================================")
+    print("       DeepSeek-OCR PDF to MD")
+    print("====================================")
 
-    # 1. GPU 检查
-    print_gpu_info()
+    # 1. 下载模型并修复模型代码
+    model_path = download_model()
 
-    # 2. 创建目录
-    IMAGE_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    # 2. 下载 PDF
+    pdf_path = download_pdf()
 
-    LABEL_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    # 3. PDF 渲染为灰度图片
+    tasks = render_pdf(pdf_path)
 
-    TEMP_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    if not tasks:
+        raise RuntimeError("PDF 没有可处理的页面")
 
-    # 3. 下载 PDF 并渲染
-    all_tasks = []
+    # 4. 双 GPU 数据并行识别
+    run_multi_gpu(tasks, model_path)
 
-    for pdf_filename in PDF_FILES:
+    # 5. 清理临时目录
+    if TEMP_DIR.exists():
+        shutil.rmtree(TEMP_DIR)
 
-        tasks = prepare_pdf(pdf_filename)
+    # 6. 打包
+    make_zip()
 
-        all_tasks.extend(tasks)
-
-    print(
-        f"\n全部 PDF 渲染完成，"
-        f"总任务数: {len(all_tasks)}"
-    )
-
-    # 4. 多 GPU 数据并行识别
-    total_success, failed_pages = run_multi_gpu(
-        all_tasks
-    )
-
-    total_failed = len(failed_pages)
-
-    # 5. 打包数据集
-    create_zip()
-
-    # 6. 最终统计
-    print("\n========== 全部任务完成 ==========")
-
-    print(f"总页面: {len(all_tasks)}")
-    print(f"成功页面: {total_success}")
-    print(f"失败页面: {total_failed}")
-
-    if failed_pages:
-
-        print("\n失败页面列表:")
-
-        for pdf_name, page_number, error in failed_pages:
-
-            print(
-                f"{pdf_name} 第 {page_number} 页: {error}"
-            )
-
-    print(f"\n图片目录: {IMAGE_DIR}")
-    print(f"标签目录: {LABEL_DIR}")
-    print(f"压缩包: {ZIP_PATH.resolve()}")
+    print("\n====================================")
+    print("任务结束")
+    print(f"图片目录：{IMAGE_DIR}")
+    print(f"标签目录：{LABEL_DIR}")
+    print(f"数据集压缩包：{ZIP_PATH}")
+    print("====================================")
 
 
 if __name__ == "__main__":
-
-    # Windows / Kaggle 均使用 spawn
     mp.freeze_support()
-
     main()
