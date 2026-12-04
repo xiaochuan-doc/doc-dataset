@@ -259,7 +259,6 @@ def gpu_worker(gpu_id, tasks, result_queue, model_path):
             trust_remote_code=True,
             use_safetensors=True,
             torch_dtype=DTYPE,
-            low_cpu_mem_usage=True,
             local_files_only=True,
         )
 
